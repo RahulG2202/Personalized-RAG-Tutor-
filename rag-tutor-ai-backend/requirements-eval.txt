@@ -1,0 +1,18 @@
+# Evaluation-only dependencies. Deliberately NOT in requirements.txt — Render
+# installs that file for the web service and Celery worker, and none of this is
+# needed at runtime.
+#
+#   pip install -r requirements-eval.txt
+#
+# Pulls in the app requirements too, since the harness imports app.* to measure
+# the same code path production runs.
+-r requirements.txt
+
+# LLM-as-judge metrics (Phase 3). The 0.2.x line is the one that targets
+# langchain-core 0.3.x; ragas 0.3+ reworked the metric API and does not match
+# the pinned langchain 0.3.14 stack.
+ragas==0.2.15
+datasets==3.2.0
+
+# Result tables and sweep summaries (Phase 2 onward).
+pandas==2.2.3
