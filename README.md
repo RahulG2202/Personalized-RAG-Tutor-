@@ -166,6 +166,14 @@ The sparse encoder:
 }
 ```
 
+BM25 weights depend on corpus statistics (document count, term document
+frequency, average chunk length), so they are fit on the whole index, not just
+the PDFs in the current ingestion run. On each ingest, `add_documents()` reads
+the text of every chunk already in Pinecone, fits BM25 on those plus the new
+chunks, embeds and upserts only the new chunks, and rewrites the sparse vectors
+of existing chunks whose weights changed (their dense vectors are reused).
+Deleting a PDF triggers the same refit over what remains.
+
 During upsert, each chunk becomes one hybrid Pinecone vector:
 
 ```python

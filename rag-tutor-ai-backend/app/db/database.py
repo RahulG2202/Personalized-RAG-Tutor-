@@ -277,38 +277,214 @@ class VectorDatabase:
         return len(matches or []) > 0
 
     def add_documents(self, chunks, batch_size: int = 100):
+        """
+        Upload new chunks while keeping BM25 weights corpus-wide.
+
+        BM25 document weights depend on corpus statistics (document count,
+        document frequency per term, average document length). Encoding only
+        the new chunks would fit those stats to this batch alone, so sparse
+        values from different ingestion runs would sit on different scales.
+        Instead, the sparse encoder is fit on every chunk already in the
+        index plus the new ones. New chunks are dense-embedded and upserted;
+        existing chunks keep their stored dense vectors and only get their
+        sparse vectors rewritten.
+        """
         if not chunks:
             return
 
-        texts = [chunk.page_content for chunk in chunks]
-        sparse_vectors = self.sparse_encoder.encode_documents(texts)
-        index = self.get_index()
+        with self._lock:
+            index = self.get_index()
+            new_ids = [
+                self._document_id(chunk, chunk_index)
+                for chunk_index, chunk in enumerate(chunks)
+            ]
+            new_id_set = set(new_ids)
+            existing_records = [
+                record
+                for record in self._fetch_all_records(index, batch_size)
+                if record["id"] not in new_id_set
+            ]
 
-        for start in range(0, len(chunks), batch_size):
-            batch_chunks = chunks[start:start + batch_size]
-            batch_texts = texts[start:start + batch_size]
-            dense_vectors = self.get_embeddings().embed_documents(batch_texts)
-            vectors = []
+            texts = [chunk.page_content for chunk in chunks]
+            corpus_texts = texts + [record["text"] for record in existing_records]
+            sparse_vectors = self.sparse_encoder.encode_documents(corpus_texts)
 
-            for offset, chunk in enumerate(batch_chunks):
-                chunk_index = start + offset
-                metadata = dict(chunk.metadata or {})
-                metadata["text"] = chunk.page_content
-                metadata["retrieval_strategy"] = "hybrid_dense_bm25"
+            for start in range(0, len(chunks), batch_size):
+                batch_chunks = chunks[start:start + batch_size]
+                batch_texts = texts[start:start + batch_size]
+                dense_vectors = self.get_embeddings().embed_documents(batch_texts)
+                vectors = []
 
-                vector = {
-                    "id": self._document_id(chunk, chunk_index),
-                    "values": dense_vectors[offset],
-                    "metadata": metadata
-                }
+                for offset, chunk in enumerate(batch_chunks):
+                    chunk_index = start + offset
+                    metadata = dict(chunk.metadata or {})
+                    metadata["text"] = chunk.page_content
+                    metadata["retrieval_strategy"] = "hybrid_dense_bm25"
 
-                if sparse_vectors[chunk_index]["indices"]:
-                    vector["sparse_values"] = sparse_vectors[chunk_index]
+                    vector = {
+                        "id": new_ids[chunk_index],
+                        "values": dense_vectors[offset],
+                        "metadata": metadata
+                    }
 
-                vectors.append(vector)
+                    if sparse_vectors[chunk_index]["indices"]:
+                        vector["sparse_values"] = sparse_vectors[chunk_index]
 
-            index.upsert(vectors=vectors)
-            print(f"Uploaded hybrid batch {start // batch_size + 1}...")
+                    vectors.append(vector)
+
+                index.upsert(vectors=vectors)
+                print(f"Uploaded hybrid batch {start // batch_size + 1}...")
+
+            self._rewrite_sparse_vectors(
+                index,
+                existing_records,
+                sparse_vectors[len(texts):],
+                batch_size
+            )
+
+    def refresh_sparse_vectors(
+        self,
+        exclude_source_files=None,
+        batch_size: int = 100
+    ):
+        """
+        Refit BM25 on the chunks currently in the index and rewrite any
+        sparse vector that changed. Called after deletes, since removing
+        documents changes the corpus statistics too.
+
+        exclude_source_files drops records that were just deleted but may
+        still be listed, because Pinecone deletes are eventually consistent;
+        without it a refresh could upsert them back.
+        """
+        excluded = set(exclude_source_files or [])
+
+        with self._lock:
+            index = self.get_index()
+            records = [
+                record
+                for record in self._fetch_all_records(index, batch_size)
+                if record["metadata"].get("source_file") not in excluded
+            ]
+            sparse_vectors = self.sparse_encoder.encode_documents(
+                [record["text"] for record in records]
+            )
+
+            return self._rewrite_sparse_vectors(
+                index,
+                records,
+                sparse_vectors,
+                batch_size
+            )
+
+    def _rewrite_sparse_vectors(self, index, records, sparse_vectors, batch_size):
+        changed = []
+
+        for record, sparse_vector in zip(records, sparse_vectors):
+            if self._same_sparse_vector(record["sparse_values"], sparse_vector):
+                continue
+
+            vector = {
+                "id": record["id"],
+                "values": record["values"],
+                "metadata": record["metadata"]
+            }
+
+            if sparse_vector["indices"]:
+                vector["sparse_values"] = sparse_vector
+
+            changed.append(vector)
+
+        for start in range(0, len(changed), batch_size):
+            index.upsert(vectors=changed[start:start + batch_size])
+
+        if changed:
+            print(f"Re-encoded BM25 sparse vectors for {len(changed)} existing chunks.")
+
+        return len(changed)
+
+    def _same_sparse_vector(self, current, updated, tolerance: float = 1e-6):
+        current = current or {"indices": [], "values": []}
+
+        if list(current.get("indices") or []) != list(updated["indices"]):
+            return False
+
+        return all(
+            abs(float(old) - float(new)) <= tolerance
+            for old, new in zip(current.get("values") or [], updated["values"])
+        )
+
+    def _list_all_ids(self, index):
+        try:
+            return [
+                vector_id
+                for page in index.list()
+                for vector_id in page
+            ]
+        except Exception as exc:
+            # list() is only available on serverless indexes. Fall back to a
+            # placeholder query, which caps at 10,000 ids.
+            print(f"Pinecone list() unavailable ({exc}); falling back to query.")
+
+        results = index.query(
+            vector=[1.0] + [0.0] * (ingestion_settings.EMBEDDING_DIMENSIONS - 1),
+            top_k=10000,
+            include_metadata=False
+        )
+        matches = getattr(results, "matches", None)
+
+        if matches is None and isinstance(results, dict):
+            matches = results.get("matches", [])
+
+        return [
+            getattr(match, "id", None) or match["id"]
+            for match in matches or []
+        ]
+
+    def _fetch_all_records(self, index, batch_size: int = 100):
+        """
+        Every stored chunk that carries its text, as plain dicts with id,
+        values, sparse_values, metadata and text.
+        """
+        ids = self._list_all_ids(index)
+        records = []
+
+        for start in range(0, len(ids), batch_size):
+            response = index.fetch(ids=ids[start:start + batch_size])
+            vectors = getattr(response, "vectors", None)
+
+            if vectors is None and isinstance(response, dict):
+                vectors = response.get("vectors", {})
+
+            for vector_id, vector in (vectors or {}).items():
+                record = self._record_from_vector(vector_id, vector)
+
+                if record["text"]:
+                    records.append(record)
+
+        return records
+
+    def _record_from_vector(self, vector_id, vector):
+        def field(name):
+            if isinstance(vector, dict):
+                return vector.get(name)
+            return getattr(vector, name, None)
+
+        metadata = dict(field("metadata") or {})
+        sparse_values = field("sparse_values")
+
+        if sparse_values is not None and not isinstance(sparse_values, dict):
+            sparse_values = {
+                "indices": list(getattr(sparse_values, "indices", []) or []),
+                "values": list(getattr(sparse_values, "values", []) or [])
+            }
+
+        return {
+            "id": field("id") or vector_id,
+            "values": list(field("values") or []),
+            "sparse_values": sparse_values,
+            "metadata": metadata,
+            "text": metadata.get("text") or ""
+        }
 
     def hybrid_search(self, query: str, k: int, alpha: float = 0.5):
         dense_query = self.get_embeddings().embed_query(query)
@@ -388,6 +564,8 @@ class VectorDatabase:
         for source_file in unique_source_files:
             db.delete(filter={"source_file": source_file})
             deleted_sources.append(source_file)
+
+        self.refresh_sparse_vectors(exclude_source_files=deleted_sources)
 
         return deleted_sources
 

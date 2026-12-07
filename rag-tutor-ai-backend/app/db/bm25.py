@@ -67,6 +67,13 @@ class BM25SparseEncoder:
         self.stopwords = stopwords
 
     def encode_documents(self, texts: list[str]):
+        """
+        Fit BM25 on texts and return one sparse vector per text.
+
+        IDF and average document length come from exactly these texts, so
+        pass the whole corpus, not just newly ingested chunks.
+        VectorDatabase.add_documents does this.
+        """
         if not texts:
             return []
 
