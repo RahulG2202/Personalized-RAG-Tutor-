@@ -9,6 +9,12 @@ and `load_dotenv` does not overwrite variables that are already present in
 means every `eval.*` module is guaranteed to see the eval configuration no
 matter what order it imports things in.
 
+Precedence is: variables already exported in the shell > `eval/.env.eval` >
+`.env`. Shell variables win so that a sweep can run
+`RETRIVAL_K=5 python -m eval.<module>` without editing `.env.eval`. The index
+guard checks the *effective* index name, so a shell override cannot point an
+eval run at production either.
+
 The index guard exists because eval runs re-ingest the frozen corpus with
 `reset_db=True`, and `reset_db` deletes every vector in the configured index.
 Pointing that at the production index would destroy real user data.
@@ -79,7 +85,13 @@ def load_eval_env(force: bool = False):
     eval_values = read_env_file(EVAL_ENV_FILE)
     prod_values = read_env_file(PROD_ENV_FILE)
 
-    eval_index = eval_values.get("PINECONE_INDEX_NAME", "")
+    # Shell-exported variables beat .env.eval, so sweeps can override knobs
+    # per run. Everything below checks the values that will actually be used.
+    effective_values = {
+        key: os.environ.get(key, value) for key, value in eval_values.items()
+    }
+
+    eval_index = effective_values.get("PINECONE_INDEX_NAME", "")
     prod_index = prod_values.get("PINECONE_INDEX_NAME", "")
 
     if not eval_index:
@@ -96,7 +108,7 @@ def load_eval_env(force: bool = False):
             f"PINECONE_INDEX_NAME in {EVAL_ENV_FILE}."
         )
 
-    eval_prefix = eval_values.get("AWS_S3_PREFIX", "")
+    eval_prefix = effective_values.get("AWS_S3_PREFIX", "")
     prod_prefix = prod_values.get("AWS_S3_PREFIX", "")
 
     if eval_prefix and prod_prefix and eval_prefix == prod_prefix:
@@ -106,7 +118,8 @@ def load_eval_env(force: bool = False):
             "it and scores stop being comparable across runs."
         )
 
-    os.environ.update(eval_values)
+    for key, value in eval_values.items():
+        os.environ.setdefault(key, value)
 
     for directory in (CORPUS_DIR, DATASETS_DIR, RESULTS_DIR):
         directory.mkdir(parents=True, exist_ok=True)

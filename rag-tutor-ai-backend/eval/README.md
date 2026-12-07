@@ -14,14 +14,26 @@ needs an LLM judge.
 
 ## Phase 0 setup (this directory)
 
+The backend targets Python 3.10; the pinned requirements do not install on
+3.13. All commands run from `rag-tutor-ai-backend/`.
+
 ```bash
 cd rag-tutor-ai-backend
+python3.10 -m venv venv && source venv/bin/activate   # or: uv venv -p 3.10
 pip install -r requirements-eval.txt
 
 cp eval/.env.eval.example eval/.env.eval
 # edit eval/.env.eval — PINECONE_INDEX_NAME must differ from the one in .env
 
-python -m eval.check_env --check-index
+python -m eval.check_env                 # offline: isolation, paths, run config
+python -m eval.check_env --check-index   # also checks the Pinecone index (needs PINECONE_API_KEY)
+```
+
+Both exit non-zero on failure. The harness's own guard rails have offline tests
+that need no keys and never touch your real `.env`:
+
+```bash
+python -m pytest tests/test_eval_harness.py
 ```
 
 Create the eval index in Pinecone with **dimension 384** and **metric
@@ -39,6 +51,16 @@ or scores are not comparable.
 `eval/.env.eval` into `os.environ`. Because `app.core.config` uses
 `load_dotenv()` — which never overwrites variables that are already set — the
 eval values win over `.env`.
+
+Precedence is **shell > `eval/.env.eval` > `.env`**. Variables you export in
+the shell win, so a sweep can override one knob per run without editing files:
+
+```bash
+RETRIVAL_K=5 HYBRID_ALPHA=0.3 python -m eval.check_env
+```
+
+The production-index guard checks the effective value, so a shell-exported
+`PINECONE_INDEX_NAME` that matches `.env` is refused too.
 
 That ordering is load-bearing, so always run eval modules as
 `python -m eval.<module>` from the backend directory. Executing a file directly
@@ -90,6 +112,10 @@ eval/
    `HYBRID_ALPHA`, then chunking and embedding model (both need a re-ingest).
 
 ## Known confound: BM25 weights are fit per ingestion run
+
+> Being fixed in [PR #3](https://github.com/RahulG2202/Personalized-RAG-Tutor-/pull/3),
+> which fits BM25 statistics over the whole corpus. Until it is merged, the
+> note below applies.
 
 `add_documents()` calls `encode_documents()` on only the current run's chunks,
 and `encode_documents()` builds a fresh `bm25s.BM25` index over exactly those

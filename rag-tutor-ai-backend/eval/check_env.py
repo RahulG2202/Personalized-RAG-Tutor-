@@ -14,6 +14,7 @@ Exits non-zero if any check fails.
 """
 
 import argparse
+import os
 
 from eval.bootstrap import (
     EVAL_ENV_FILE,
@@ -39,16 +40,18 @@ def report_isolation():
     print("\nOverrides applied:")
 
     for key in sorted(eval_values):
+        value = os.environ.get(key, eval_values[key])
         prod_value = prod_values.get(key)
-        marker = "=" if prod_value == eval_values[key] else "→"
+        marker = "=" if prod_value == value else "→"
         origin = f"{prod_value} {marker} " if prod_value is not None else ""
-        print(f"  {key:<22} {origin}{eval_values[key]}")
+        shell = "  (from shell)" if value != eval_values[key] else ""
+        print(f"  {key:<22} {origin}{value}{shell}")
 
     if not prod_values.get("PINECONE_INDEX_NAME"):
         print(
             "\n⚠️  .env has no PINECONE_INDEX_NAME, so the production-index "
             "guard has nothing to compare against. Confirm by hand that "
-            f"'{eval_values.get('PINECONE_INDEX_NAME')}' is not your live index."
+            f"'{os.environ.get('PINECONE_INDEX_NAME')}' is not your live index."
         )
 
 

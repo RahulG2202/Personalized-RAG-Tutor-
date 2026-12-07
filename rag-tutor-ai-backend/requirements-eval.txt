@@ -16,3 +16,6 @@ datasets==3.2.0
 
 # Result tables and sweep summaries (Phase 2 onward).
 pandas==2.2.3
+
+# Offline tests for the harness guard rails (tests/test_eval_harness.py).
+pytest==8.3.4
