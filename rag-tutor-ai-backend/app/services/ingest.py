@@ -189,6 +189,9 @@ class IngestService:
             batch_size = 100
             print(f"Uploading {len(chunks)} chunks in batches of {batch_size}...")
 
+            # Only the new chunks are embedded and uploaded here, but
+            # add_documents refits BM25 on the whole index, so existing
+            # chunks' sparse weights are rewritten to the new corpus stats.
             vector_db.add_documents(chunks, batch_size=batch_size)
 
         return processed_files, len(all_pages)
