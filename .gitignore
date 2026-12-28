@@ -6,3 +6,5 @@
 # Logs and temporary files
 *.log
 *.tmp
+graphify-out/
+CLAUDE.md
