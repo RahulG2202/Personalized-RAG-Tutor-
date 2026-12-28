@@ -57,10 +57,10 @@ class IngestionSettings(BaseSettings):
 
 
 class ChatSettings(BaseSettings):
-    LLM_MODEL: str = "gemini-2.5-flash"
-    RETRIVAL_K: int = 3
+    LLM_MODEL: str = env_value("LLM_MODEL", "gemini-2.5-flash")
+    RETRIVAL_K: int = env_int("RETRIVAL_K", 3)
     HYBRID_ALPHA: float = env_float("HYBRID_ALPHA", 0.5)
-    TEMPERATURE: float = 0.7
+    TEMPERATURE: float = env_float("TEMPERATURE", 0.7)
 
 
 class S3Settings(BaseSettings):

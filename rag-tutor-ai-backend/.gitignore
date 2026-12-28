@@ -1,6 +1,8 @@
 
 # Environment variables
 .env*
+!.env.example
+!eval/.env.eval.example
 *.pem*
 
 venv/
@@ -9,3 +11,8 @@ __pycache__/
 
 temp_compressed/
 data/
+
+# Eval harness. The frozen corpus PDFs are large and often not redistributable,
+# so they stay local — but eval/datasets and eval/results ARE tracked, since the
+# golden set and past scores are what make runs comparable over time.
+eval/corpus/*.pdf
