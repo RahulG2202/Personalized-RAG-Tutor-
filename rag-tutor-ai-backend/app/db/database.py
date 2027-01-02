@@ -516,10 +516,12 @@ class VectorDatabase:
         for match in matches or []:
             metadata = getattr(match, "metadata", None)
             score = getattr(match, "score", None)
+            chunk_id = getattr(match, "id", None)
 
             if metadata is None and isinstance(match, dict):
                 metadata = match.get("metadata", {})
                 score = match.get("score")
+                chunk_id = match.get("id")
 
             metadata = dict(metadata or {})
             page_content = (
@@ -532,6 +534,7 @@ class VectorDatabase:
                 metadata["score"] = float(score)
 
             documents.append(Document(
+                id=chunk_id,
                 page_content=page_content,
                 metadata=metadata
             ))

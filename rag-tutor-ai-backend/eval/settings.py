@@ -34,6 +34,10 @@ class EvalSettings(BaseSettings):
         return self.DATASETS_DIR / "golden_set.jsonl"
 
     @property
+    def candidates_path(self) -> Path:
+        return self.DATASETS_DIR / "golden_candidates.jsonl"
+
+    @property
     def results_summary_path(self) -> Path:
         return self.RESULTS_DIR / "RESULTS.md"
 

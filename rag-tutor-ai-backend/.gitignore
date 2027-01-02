@@ -16,3 +16,6 @@ data/
 # so they stay local — but eval/datasets and eval/results ARE tracked, since the
 # golden set and past scores are what make runs comparable over time.
 eval/corpus/*.pdf
+# Unreviewed candidates carry full chunk text from the corpus. Only the reviewed
+# golden_set.jsonl, which doesn't, is tracked.
+eval/datasets/golden_candidates.jsonl
