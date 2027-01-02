@@ -33,7 +33,7 @@ Both exit non-zero on failure. The harness's own guard rails have offline tests
 that need no keys and never touch your real `.env`:
 
 ```bash
-python -m pytest tests/test_eval_harness.py
+python -m pytest tests/test_eval_harness.py tests/test_eval_retrieval.py
 ```
 
 Create the eval index in Pinecone with **dimension 384** and **metric
@@ -44,6 +44,55 @@ are only supported on dotproduct indexes.
 Then drop 3–5 PDFs into `eval/corpus/` and upload them to the S3 prefix named in
 `eval/.env.eval`. This is the **frozen corpus**: it must not change between runs,
 or scores are not comparable.
+
+## Phase 1: golden set
+
+These need `PINECONE_API_KEY`, `HUGGINGFACEHUB_API_TOKEN`, `GOOGLE_API_KEY` and
+the S3 settings, from `.env` or the shell.
+
+```bash
+# 1. Wipe the eval index and ingest the frozen corpus
+python -m eval.ingest_corpus --confirm-index rag-tutor-eval
+
+# 2. Generate candidate questions with EVAL_JUDGE_MODEL
+python -m eval.build_golden_set --count 80 --negatives 15
+
+# 3. Accept, edit or reject each one (saves as you go)
+python -m eval.review_golden_set
+```
+
+Only accepted questions reach `datasets/golden_set.jsonl`, which is tracked in
+git. Candidates hold full chunk text, so they stay local. Out-of-scope
+candidates are shown next to the closest chunks in the index, because the model
+that wrote them only saw a sample of the corpus.
+
+Each question is labelled with the one chunk it was written from. If another
+chunk answers it just as well, add that chunk's ID to `relevant_chunk_ids` and
+its `source_file#page` key to `relevant_pages`, otherwise a good result is
+scored as a miss. Until then, recall equals hit rate.
+
+## Phase 2: retrieval sweep
+
+```bash
+python -m eval.run_retrieval
+python -m eval.run_retrieval --k 1,3,5 --alpha 0.3,0.5 --match page
+```
+
+Scores hit rate, recall, MRR and nDCG for every `k × alpha` pair. Each run
+appends a table to `results/RESULTS.md` and saves every ranking to
+`results/<run>.json`. Your configured `RETRIVAL_K` and `HYBRID_ALPHA` are always
+included as the baseline.
+
+- **Comparing alphas:** the last column is the nDCG change against the baseline
+  alpha at the same `k`, with a 95% interval. If the interval includes 0, the
+  golden set can't tell the two apart. A full grid makes many comparisons, so
+  a narrow win may still be chance.
+- **Comparing k:** hit rate and recall can only go up with `k`. Weigh the gain
+  against the longer prompt.
+- **Alpha 0 and 1** send Pinecone an all-zero dense or sparse vector. That is
+  untested against a real index, so they are not in the default grid.
+- **After a chunking change,** chunk IDs change and the run refuses to start.
+  Use `--match page`, which counts any chunk from the right page.
 
 ## How isolation works
 
@@ -92,6 +141,13 @@ eval/
 ├── bootstrap.py        env loading + production-index guard
 ├── settings.py         judge model, paths, run-config snapshot
 ├── check_env.py        Phase 0 smoke test
+├── ingest_corpus.py    Phase 1: wipe and ingest the frozen corpus
+├── build_golden_set.py Phase 1: generate candidate questions
+├── review_golden_set.py Phase 1: accept, edit or reject candidates
+├── run_retrieval.py    Phase 2: k × alpha sweep
+├── metrics.py          hit rate, recall, MRR, nDCG, bootstrap interval
+├── golden_set.py       golden set format and validation
+├── corpus_index.py     reads chunks back from the eval index
 ├── corpus/             frozen eval PDFs (gitignored; upload to eval S3 prefix)
 ├── datasets/           golden_set.jsonl (Phase 1, tracked)
 └── results/            per-run scores + RESULTS.md (Phase 2+, tracked)
@@ -99,32 +155,15 @@ eval/
 
 ## Remaining phases
 
-1. **Golden dataset** (~60–100 Q/A pairs) — generate candidates from ingested
-   chunks, then human-review. `_document_id()` in `app/db/database.py` is a
-   deterministic hash of source+page+content, so ground-truth chunk IDs come
-   for free. Include out-of-scope negatives to test whether the refusal rule in
-   `engine.py` actually fires.
-2. **Retrieval metrics** — Hit Rate@k, Recall@k, MRR, nDCG@k over a
-   `k × alpha` grid. No LLM, so run this often.
 3. **Generation metrics** — Ragas faithfulness, answer relevancy, context
-   precision, context recall, plus refusal correctness on the negative set.
+   precision, context recall, plus refusal correctness on the out-of-scope set.
 4. **Ablations** — in payoff order: `RETRIVAL_K`, `TEMPERATURE`,
    `HYBRID_ALPHA`, then chunking and embedding model (both need a re-ingest).
 
-## Known confound: BM25 weights are fit per ingestion run
+## BM25 weights
 
-> Being fixed in [PR #3](https://github.com/RahulG2202/Personalized-RAG-Tutor-/pull/3),
-> which fits BM25 statistics over the whole corpus. Until it is merged, the
-> note below applies.
-
-`add_documents()` calls `encode_documents()` on only the current run's chunks,
-and `encode_documents()` builds a fresh `bm25s.BM25` index over exactly those
-texts — so IDF is computed relative to that batch, not the whole corpus.
-
-Ingest three PDFs today and one more tomorrow, and the second run's sparse
-values sit on a different scale while competing in the same index.
-
-**Consequence for eval:** every run must ingest the full corpus in one
-`reset_db=True` pass, or results are not reproducible. Whether the incremental
-path is bad enough to need fixing (persisting global corpus statistics) is
-itself worth measuring in Phase 2.
+BM25 statistics are fit over the whole corpus on every ingest (PR #3), so scores
+no longer depend on how uploads were split. An index filled before that change
+keeps its old weights until the next ingest that adds or deletes a document, or
+one call to `vector_db.refresh_sparse_vectors()`. `eval.ingest_corpus` starts
+from an empty index, so eval runs are not affected.
